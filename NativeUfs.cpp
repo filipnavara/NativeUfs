@@ -1750,6 +1750,14 @@ extern "C" int native_ufs_store_write_cached (uint64_t rel, uint32_t blocks, con
   return storeWrite (rel, blocks, src, false);
 }
 
+// UniXNU RamBlock's write-back overlay (upstream ShengUfs 79ebdeb) writes its pages without forced unit access and syncs before the
+// bitmap. This fork keeps its single-command path: the cached write is the forced-unit-access write, durable at once, so the
+// overlay's later sync finds nothing left in the device's cache. Slower than upstream's, never less safe.
+extern "C" int native_ufs_store_write_cached (uint64_t rel, uint32_t blocks, const void *src)
+{
+  return native_ufs_store_write (rel, blocks, src);
+}
+
 extern "C" int native_ufs_store_sync (void)
 {
   if (storeMode () != 2 || !gStoreRegionBlocks) return 0;
