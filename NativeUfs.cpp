@@ -2548,9 +2548,12 @@ bool NativeUfsBlock::start (IOService *provider)
   }
   // These windows belong to internal UFS. Disk Arbitration otherwise defers
   // their mounts until login and can unmount the App cryptex during boot.
+  // The interconnect is Apple Fabric, as on iPhone storage, not Virtual Interface: with that IOMediaBSDClient answers
+  // DKIOCISVIRTUAL and XNU marks every volume MNT_REMOVABLE, and CoreFoundation then reads whole loctables into memory
+  // instead of mapping them (42 MB SymbolNamesLastResort in every widget extension, killed at their 30 MB limit).
   OSDictionary *protocol = OSDictionary::withCapacity (2);
   OSString *location = OSString::withCString (kIOPropertyInternalKey);
-  OSString *interconnect = OSString::withCString (kIOPropertyPhysicalInterconnectTypeVirtual);
+  OSString *interconnect = OSString::withCString (kIOPropertyPhysicalInterconnectTypeAppleFabric);
   const bool identified = protocol && location && interconnect &&
       protocol->setObject (kIOPropertyPhysicalInterconnectLocationKey, location) &&
       protocol->setObject (kIOPropertyPhysicalInterconnectTypeKey, interconnect) &&
