@@ -2015,6 +2015,48 @@ extern "C" unsigned native_ufs_store_gpt_check (void)
 // for a bounce buffer, the reads, the block verification and the copy to the caller), and the requests that had to wait for a bounce
 // buffer with the time they waited.
 static volatile uint64_t gWindowRequests = 0, gWindowBytes = 0, gWindowTicks = 0, gBounceWaits = 0, gBounceWaitTicks = 0;
+// Who reads the root windows, for the log (native_ufs_window_text): bytes and requests per window and per calling process name (the
+// first 12 names seen; later ones count under "+"). A spin lock: the rows are touched once per request.
+extern "C" void proc_selfname (char *buf, int size);
+struct UfsReadTally { char name[20]; uint64_t bytes, requests; };
+// On the heap (__DATA is full): 6 window rows, then 13 process rows; allocated by the first window that starts.
+static UfsReadTally *gWindowTally, *gProcTally;
+static volatile uint32_t gTallyLock = 0;
+static void tallyRow (UfsReadTally *rows, unsigned count, const char *name, uint64_t bytes)
+{
+  unsigned k = 0;
+  for (; k < count - 1; ++k) {
+    if (!rows[k].name[0]) { strlcpy (rows[k].name, name, sizeof rows[k].name); break; }
+    if (!strncmp (rows[k].name, name, sizeof rows[k].name - 1)) break;
+  }
+  if (k == count - 1 && !rows[k].name[0]) strlcpy (rows[k].name, "+", sizeof rows[k].name);
+  rows[k].bytes += bytes; rows[k].requests++;
+}
+static void tallyWindowRead (const char *window, uint64_t bytes)
+{
+  if (!gWindowTally) return;
+  char process[20] = {};
+  proc_selfname (process, sizeof process);
+  while (__atomic_exchange_n (&gTallyLock, 1U, __ATOMIC_ACQUIRE)) {}
+  tallyRow (gWindowTally, 6, window, bytes);
+  tallyRow (gProcTally, 13, process[0] ? process : "-", bytes);
+  __atomic_store_n (&gTallyLock, 0U, __ATOMIC_RELEASE);
+}
+// "name MiB/requests" per window, then per process, busiest first is not kept: in the order first seen.
+extern "C" void native_ufs_window_text (char *out, size_t size)
+{
+  if (!out || !size) return;
+  out[0] = 0;
+  if (!gWindowTally) return;
+  int at = snprintf (out, size, "windows:");
+  for (unsigned k = 0; k < 6 && gWindowTally[k].name[0] && at > 0 && (size_t) at < size; ++k)
+    at += snprintf (out + at, size - at, " %s %lluM/%llu", gWindowTally[k].name, (unsigned long long) (gWindowTally[k].bytes >> 20),
+                    (unsigned long long) gWindowTally[k].requests);
+  if (at > 0 && (size_t) at < size) at += snprintf (out + at, size - at, " | procs:");
+  for (unsigned k = 0; k < 13 && gProcTally[k].name[0] && at > 0 && (size_t) at < size; ++k)
+    at += snprintf (out + at, size - at, " %s %lluM/%llu", gProcTally[k].name, (unsigned long long) (gProcTally[k].bytes >> 20),
+                    (unsigned long long) gProcTally[k].requests);
+}
 
 // One read-only window of the root image as a block device: 512-byte sectors on top of 4096-byte
 // UFS blocks, so the unchanged dmg disk images (GPT with 512-byte sectors) parse as they do on
@@ -2154,6 +2196,13 @@ bool NativeUfsBlock::configure (const char *name, uint64_t absoluteOffset, uint6
   bytes = size;
   windowLock = IOLockAlloc ();
   if (!windowLock) return false;
+  if (!gWindowTally) {
+    auto *rows = static_cast<UfsReadTally *> (IOMallocZero (sizeof (UfsReadTally) * 19));
+    UfsReadTally *none = nullptr;
+    if (rows && __atomic_compare_exchange_n (&gProcTally, &none, rows + 6, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+      __atomic_store_n (&gWindowTally, rows, __ATOMIC_RELEASE);
+    else if (rows) IOFree (rows, sizeof (UfsReadTally) * 19);
+  }
   for (unsigned k = 0; k < kBounces; ++k) {
     bounces[k] = static_cast<uint8_t *> (IOMalloc (kDataMax));
     if (!bounces[k]) {
@@ -2647,6 +2696,7 @@ IOReturn NativeUfsBlock::doAsyncReadWrite (IOMemoryDescriptor *buffer, UInt64 bl
   giveBounce (bounce);
   __atomic_fetch_add (&gWindowRequests, 1, __ATOMIC_RELAXED);
   __atomic_fetch_add (&gWindowBytes, outcome.done, __ATOMIC_RELAXED);
+  tallyWindowRead (label, outcome.done);
   __atomic_fetch_add (&gWindowTicks, mach_absolute_time () - entered, __ATOMIC_RELAXED);
   IOReturn result = outcome.status;
   uint64_t done = outcome.done;
